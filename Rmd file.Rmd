@@ -1,0 +1,221 @@
+---
+title: "Untitled"
+author: "Uzair Nauman"
+date: "2025-04-12"
+output: pdf_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+
+### **RMarkdown: Book Recommendation System**
+
+
+## Motivation and Overview
+
+The purpose of this project is to develop a **book recommendation system** based on user ratings. The system leverages collaborative filtering techniques to suggest books that are similar to ones a user has already rated. The dataset consists of user ratings on various books, along with metadata about those books (e.g., title, author, publication year). The motivation behind this system is to provide personalized book recommendations that can help users discover new books based on their preferences.
+
+## Related Work
+
+In developing this recommendation system, I was inspired by several well-known collaborative filtering methods used in popular book recommendation platforms, such as Goodreads and Amazon. These platforms use similar algorithms to suggest books based on the user-item interactions and ratings.
+
+## Initial Questions
+
+Some of the initial questions that guided this project include:
+- What books are most frequently rated by users?
+- How can we leverage user ratings to recommend books?
+- What are the key features that help determine the similarity between books?
+- How can we filter the dataset to ensure meaningful and quality recommendations?
+
+## Data
+
+The project uses three main datasets:
+1. **books.csv**: Contains details about the books (ISBN, title, author, year of publication).
+2. **users.csv**: Contains information about the users (ID, location, and age).
+3. **ratings.csv**: Contains user ratings for books (user ID, ISBN, and rating).
+
+The data is loaded and preprocessed before it is used to generate recommendations.
+
+```{r}
+# Install and load necessary libraries
+if (!requireNamespace("tidyverse", quietly = TRUE)) install.packages("tidyverse")
+if (!requireNamespace("recommenderlab", quietly = TRUE)) install.packages("recommenderlab")
+if (!requireNamespace("reshape2", quietly = TRUE)) install.packages("reshape2")
+
+library(tidyverse)
+library(recommenderlab)
+library(reshape2)
+
+```
+
+
+### Data Preparation
+
+First, the datasets are loaded, and we perform data cleaning and filtering steps to ensure that we only work with users who have provided a sufficient number of ratings, and books that have been rated by a minimum number of users. This process eliminates noise and ensures we are working with a high-quality subset of the data.
+
+```{r data-preparation}
+# Load the datasets
+books <- read.csv("books.csv")
+users <- read.csv("users.csv")
+ratings <- read.csv("ratings.csv")
+
+# Merge ratings and books
+ratings_with_books <- merge(ratings, books, by = "ISBN")
+
+# Filter for meaningful data
+# Keep users with at least 200 ratings
+user_rating_counts <- ratings_with_books %>%
+  group_by(User.ID) %>%
+  summarise(rating_count = n()) %>%
+  filter(rating_count >= 200)
+
+# Keep books with at least 50 ratings
+book_rating_counts <- ratings_with_books %>%
+  group_by(ISBN) %>%
+  summarise(book_count = n()) %>%
+  filter(book_count >= 50)
+
+# Filter the ratings
+filtered_ratings <- ratings_with_books %>%
+  filter(User.ID %in% user_rating_counts$User.ID,
+         ISBN %in% book_rating_counts$ISBN)
+
+# Create a clean book reference table
+book_reference <- filtered_ratings %>%
+  select(ISBN, Book.Title, Book.Author) %>%
+  distinct(ISBN, .keep_all = TRUE)
+```
+
+### Recommendation Algorithm
+
+The recommendation system uses **cosine similarity** to find similar books based on the ratings provided by users. The `recommenderlab` package is used to perform this similarity calculation. The system then generates a list of recommended books based on this similarity measure.
+
+```{r}
+# Create rating matrix -----------------------------------------------------
+# Create user-item matrix
+rating_matrix <- filtered_ratings %>%
+  select(User.ID, ISBN, Book.Rating) %>%
+  group_by(User.ID, ISBN) %>%
+  summarise(Book.Rating = mean(Book.Rating, na.rm = TRUE)) %>%
+  ungroup() %>%
+  pivot_wider(names_from = ISBN, values_from = Book.Rating, values_fill = 0) %>%
+  as.data.frame()
+
+# Set row names and remove User.ID column
+rownames(rating_matrix) <- rating_matrix$User.ID
+rating_matrix <- rating_matrix[, -1]
+
+# Convert to realRatingMatrix
+rating_matrix <- as(as.matrix(rating_matrix), "realRatingMatrix")
+
+# Create recommendation function -------------------------------------------
+recommend_books <- function(book_title, n_recommendations = 5) {
+  # Standardize the input title
+  book_title <- tolower(trimws(book_title))
+  
+  # Find the ISBN for the requested book
+  book_isbn <- book_reference %>%
+    filter(tolower(trimws(Book.Title)) == book_title) %>%
+    pull(ISBN) %>%
+    first()
+  
+  if (is.na(book_isbn)) {
+    return(paste("Book not found in our database:", book_title))
+  }
+  
+  # Calculate similarity (cosine) between items
+  similarity_matrix <- similarity(rating_matrix, method = "cosine", which = "items")
+  
+  # Convert to matrix and set row/col names
+  sim_matrix <- as.matrix(similarity_matrix)
+  rownames(sim_matrix) <- colnames(sim_matrix) <- colnames(rating_matrix)
+  
+  # Find similar items
+  similar_items <- sort(sim_matrix[book_isbn, ], decreasing = TRUE)
+  
+  # Get top N similar items (excluding self)
+  top_items <- similar_items[2:(n_recommendations + 1)]
+  
+  # Get book details for recommendations
+  recommendations <- book_reference %>%
+    filter(ISBN %in% names(top_items)) %>%
+    left_join(books %>% select(ISBN, Image.URL.S), by = "ISBN") %>%
+    mutate(Similarity = top_items[match(ISBN, names(top_items))]) %>%
+    arrange(desc(Similarity)) %>%
+    select(Book.Title, Book.Author, Image.URL.S)
+  
+  return(recommendations)
+}
+
+```
+
+
+### Example: Get Book Recommendations
+
+Here’s an example of how we can use the `recommend_books()` function to get recommendations for a given book.
+
+```{r example-recommendations}
+# Example: Get recommendations for a book
+recommend_books("1984", n_recommendations = 5)
+```
+
+### Get Top Books
+
+In addition to recommending similar books, we can also list the **top books** based on the number of ratings and their average rating.
+
+```{r}
+get_top_books <- function(n = 10) {
+  # Step 1: Calculate average rating and count per ISBN
+  top_books_stats <- ratings_with_books %>%
+    filter(ISBN %in% book_reference$ISBN) %>%
+    group_by(ISBN, Book.Title, Book.Author) %>%
+    summarise(
+      Average.Rating = mean(Book.Rating, na.rm = TRUE),
+      Rating.Count = n(),
+      .groups = "drop"
+    ) %>%
+    arrange(desc(Rating.Count)) %>%
+    head(n)
+  
+  # Step 2: Join with book details like Image.URL.S
+  top_books <- top_books_stats %>%
+    left_join(books %>% select(ISBN, Image.URL.S), by = "ISBN") %>%
+    select(Book.Title, Book.Author, Average.Rating, Rating.Count, Image.URL.S)
+  
+  return(top_books)
+}
+
+# Get top 10 books
+get_top_books(10)
+```
+
+## Narrative and Summary
+
+Through this project, we have developed a book recommendation system that is capable of suggesting similar books based on user preferences. The system uses collaborative filtering (cosine similarity) to determine the similarity between books and recommend the most similar ones. We also explored the top-rated books and books by author and publication year as part of the recommendations.
+
+The system’s main limitations are:
+- The quality of recommendations is limited to the amount and variety of data available.
+- We filtered the dataset for users with at least 200 ratings and books with at least 50 ratings, which may eliminate some users and books from the recommendation process.
+
+## Conclusion
+
+This recommendation system provides a useful way for users to discover new books based on their tastes and preferences. Future improvements could include adding more sophisticated recommendation techniques, such as matrix factorization, or incorporating additional features like genre and tags for even more personalized suggestions.
+
+```
+
+---
+
+### Explanation of the Sections:
+
+1. **Motivation and Overview**: Provides context and explains the purpose of the project.
+2. **Related Work**: Mentions any sources of inspiration for the project.
+3. **Initial Questions**: Discusses what questions were being addressed by the recommendation system.
+4. **Data**: Describes the data sources and cleaning steps.
+5. **Recommendation Algorithm**: Details the recommendation algorithm implementation.
+6. **Example Usage**: Shows how to use the recommendation system.
+7. **Top Books**: Example code for fetching the top-rated books.
+8. **Narrative and Summary**: Summarizes findings and acknowledges limitations.
+
+This RMarkdown file provides a complete and detailed overview of your algorithm and its implementation, and it will render nicely into an HTML report when you knit it. Let me know if you need to adjust any parts, or if you’d like to proceed to the Shiny app section!

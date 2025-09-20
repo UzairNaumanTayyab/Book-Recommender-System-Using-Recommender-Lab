@@ -1,0 +1,511 @@
+---
+title: "Book Recommendation System Advanced R Final Project"
+author: "Uzair Nauman / Rohan Patil / Bhavya Patel"
+date: "2025-04-12"
+output: pdf_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+
+### **RMarkdown: Book Recommendation System**
+
+
+## Motivation and Overview
+
+The purpose of this project is to develop a **book recommendation system** based on user ratings. The system leverages collaborative filtering techniques to suggest books that are similar to ones a user has already rated. The dataset consists of user ratings on various books, along with metadata about those books (e.g., title, author, publication year). The motivation behind this system is to provide personalized book recommendations that can help users discover new books based on their preferences.
+
+## Related Work
+
+In developing this recommendation system, I was inspired by several well-known collaborative filtering methods used in popular book recommendation platforms, such as Goodreads and Amazon. These platforms use similar algorithms to suggest books based on the user-item interactions and ratings.
+
+## Initial Questions
+
+Some of the initial questions that guided this project include:
+- What books are most frequently rated by users?
+- How can we leverage user ratings to recommend books?
+- What are the key features that help determine the similarity between books?
+- How can we filter the dataset to ensure meaningful and quality recommendations?
+
+## Data
+
+The project uses three main datasets:
+1. **books.csv**: Contains details about the books (ISBN, title, author, year of publication).
+2. **users.csv**: Contains information about the users (ID, location, and age).
+3. **ratings.csv**: Contains user ratings for books (user ID, ISBN, and rating).
+
+The data is loaded and preprocessed before it is used to generate recommendations.
+
+```{r}
+# Install and load necessary libraries
+if (!requireNamespace("tidyverse", quietly = TRUE)) install.packages("tidyverse")
+if (!requireNamespace("recommenderlab", quietly = TRUE)) install.packages("recommenderlab")
+if (!requireNamespace("reshape2", quietly = TRUE)) install.packages("reshape2")
+
+library(tidyverse)
+library(recommenderlab)
+library(reshape2)
+
+```
+
+
+### Data Preparation
+
+First, the datasets are loaded, and we perform data cleaning and filtering steps to ensure that we only work with users who have provided a sufficient number of ratings, and books that have been rated by a minimum number of users. This process eliminates noise and ensures we are working with a high-quality subset of the data.
+
+```{r data-preparation}
+# Load the datasets
+books <- read.csv("books.csv")
+users <- read.csv("users.csv")
+ratings <- read.csv("ratings.csv")
+
+# Merge ratings and books
+ratings_with_books <- merge(ratings, books, by = "ISBN")
+
+# Filter for meaningful data
+# Keep users with at least 200 ratings
+user_rating_counts <- ratings_with_books %>%
+  group_by(User.ID) %>%
+  summarise(rating_count = n()) %>%
+  filter(rating_count >= 200)
+
+# Keep books with at least 50 ratings
+book_rating_counts <- ratings_with_books %>%
+  group_by(ISBN) %>%
+  summarise(book_count = n()) %>%
+  filter(book_count >= 50)
+
+# Filter the ratings
+filtered_ratings <- ratings_with_books %>%
+  filter(User.ID %in% user_rating_counts$User.ID,
+         ISBN %in% book_rating_counts$ISBN)
+
+# Create a clean book reference table
+book_reference <- filtered_ratings %>%
+  select(ISBN, Book.Title, Book.Author) %>%
+  distinct(ISBN, .keep_all = TRUE)
+```
+
+### Recommendation Algorithm
+
+The recommendation system uses **cosine similarity** to find similar books based on the ratings provided by users. The `recommenderlab` package is used to perform this similarity calculation. The system then generates a list of recommended books based on this similarity measure.
+
+```{r}
+# Create rating matrix -----------------------------------------------------
+# Create user-item matrix
+rating_matrix <- filtered_ratings %>%
+  select(User.ID, ISBN, Book.Rating) %>%
+  group_by(User.ID, ISBN) %>%
+  summarise(Book.Rating = mean(Book.Rating, na.rm = TRUE)) %>%
+  ungroup() %>%
+  pivot_wider(names_from = ISBN, values_from = Book.Rating, values_fill = 0) %>%
+  as.data.frame()
+
+# Set row names and remove User.ID column
+rownames(rating_matrix) <- rating_matrix$User.ID
+rating_matrix <- rating_matrix[, -1]
+
+# Convert to realRatingMatrix
+rating_matrix <- as(as.matrix(rating_matrix), "realRatingMatrix")
+
+# Create recommendation function -------------------------------------------
+recommend_books <- function(book_title, n_recommendations = 5) {
+  # Standardize the input title
+  book_title <- tolower(trimws(book_title))
+  
+  # Find the ISBN for the requested book
+  book_isbn <- book_reference %>%
+    filter(tolower(trimws(Book.Title)) == book_title) %>%
+    pull(ISBN) %>%
+    first()
+  
+  if (is.na(book_isbn)) {
+    return(paste("Book not found in our database:", book_title))
+  }
+  
+  # Calculate similarity (cosine) between items
+  similarity_matrix <- similarity(rating_matrix, method = "cosine", which = "items")
+  
+  # Convert to matrix and set row/col names
+  sim_matrix <- as.matrix(similarity_matrix)
+  rownames(sim_matrix) <- colnames(sim_matrix) <- colnames(rating_matrix)
+  
+  # Find similar items
+  similar_items <- sort(sim_matrix[book_isbn, ], decreasing = TRUE)
+  
+  # Get top N similar items (excluding self)
+  top_items <- similar_items[2:(n_recommendations + 1)]
+  
+  # Get book details for recommendations
+  recommendations <- book_reference %>%
+    filter(ISBN %in% names(top_items)) %>%
+    left_join(books %>% select(ISBN, Image.URL.S), by = "ISBN") %>%
+    mutate(Similarity = top_items[match(ISBN, names(top_items))]) %>%
+    arrange(desc(Similarity)) %>%
+    select(Book.Title, Book.Author, Image.URL.S)
+  
+  return(recommendations)
+}
+
+```
+
+
+### Example: Get Book Recommendations
+
+Here’s an example of how we can use the `recommend_books()` function to get recommendations for a given book.
+
+```{r example-recommendations}
+# Example: Get recommendations for a book
+recommend_books("1984", n_recommendations = 5)
+```
+
+### Get Top Books
+
+In addition to recommending similar books, we can also list the **top books** based on the number of ratings and their average rating.
+
+```{r}
+get_top_books <- function(n = 10) {
+  # Step 1: Calculate average rating and count per ISBN
+  top_books_stats <- ratings_with_books %>%
+    filter(ISBN %in% book_reference$ISBN) %>%
+    group_by(ISBN, Book.Title, Book.Author) %>%
+    summarise(
+      Average.Rating = mean(Book.Rating, na.rm = TRUE),
+      Rating.Count = n(),
+      .groups = "drop"
+    ) %>%
+    arrange(desc(Rating.Count)) %>%
+    head(n)
+  
+  # Step 2: Join with book details like Image.URL.S
+  top_books <- top_books_stats %>%
+    left_join(books %>% select(ISBN, Image.URL.S), by = "ISBN") %>%
+    select(Book.Title, Book.Author, Average.Rating, Rating.Count, Image.URL.S)
+  
+  return(top_books)
+}
+
+# Get top 10 books
+get_top_books(10)
+```
+
+##Shiny App
+
+```{r}
+
+# Load Shiny library
+library(shiny)
+
+# Source external scripts with core logic and EDA tab
+source("Advanced R Project.R")  # Contains recommendation logic
+source("eda_tab.R")             # Contains EDA UI and server module
+
+# Display column names of book reference (can be helpful for debugging)
+colnames(book_reference)
+
+# ---------------- UI ------------------
+
+ui <- navbarPage("Book Recommender App",
+                 
+  # Home tab for recommendations
+  tabPanel("Home",
+    sidebarLayout(
+      sidebarPanel(
+        # Dropdown for selecting a book
+        selectInput("book_input", "Select a Book:",
+                    choices = sort(unique(book_reference$Book.Title))),
+        
+        # Number input for how many recommendations to return
+        numericInput("num_recs", "Number of Recommendations:", 5, min = 1, max = 10),
+        
+        # Button to trigger recommendations
+        actionButton("go_btn", "Find Similar Books")
+      ),
+      
+      mainPanel(
+        # Conditional UI when no button has been clicked (show top books)
+        conditionalPanel(
+          condition = "input.go_btn == 0",
+          h4("Top 10 Most Rated Books"),
+          div(style = "overflow-x: auto; white-space: nowrap; margin-bottom: 30px; background: #f5f5f5; padding: 15px 10px; border-radius: 8px;",
+              uiOutput("top_books_cards")
+          ),
+        ),
+        
+        # Conditional UI when recommendations are requested
+        conditionalPanel(
+          condition = "input.go_btn > 0",
+          h4("Recommended Books:"),
+          div(style = "overflow-x: auto; white-space: nowrap; margin-bottom: 30px; background: #f5f5f5; padding: 15px 10px; border-radius: 8px;",
+              uiOutput("recommender_cards")
+          ),
+          
+          h4("Other Books by the Same Author"),
+          div(style = "overflow-x: auto; white-space: nowrap; margin-bottom: 30px; background: #f5f5f5; padding: 15px 10px; border-radius: 8px;",
+              uiOutput("same_author_cards")
+          ),
+          
+          h4("Books Published the Same Year"),
+          div(style = "overflow-x: auto; white-space: nowrap; background: #f5f5f5; padding: 15px 10px; border-radius: 8px;",
+              uiOutput("same_year_cards")
+          )
+        )
+      )
+    )
+  ),
+  
+  # EDA Tab (modular)
+  eda_tab_ui("eda")
+)
+
+# ---------------- SERVER ------------------
+
+server <- function(input, output) {
+
+  # Table fallback for top books (not used visually here)
+  output$top_books <- renderTable({
+    get_top_books()
+  })
+
+  # Reactive expressions that fetch recommendations and related books when the button is clicked
+  recs <- eventReactive(input$go_btn, {
+    recommend_books(input$book_input, input$num_recs)
+  })
+  
+  same_author_books <- eventReactive(input$go_btn, {
+    get_books_by_author(input$book_input)
+  })
+  
+  same_year_books <- eventReactive(input$go_btn, {
+    get_books_by_year(input$book_input)
+  })
+
+  # Render text-table of recommendations (optional, not shown in UI)
+  output$recommendation_table <- renderTable({
+    recs()
+  })
+
+  # Render UI for recommended books (card format)
+  output$recommender_cards <- renderUI({
+    books <- recs()
+    
+    if (is.character(books)) return(div(style = "padding: 10px; color: #666;", books))
+    if (nrow(books) == 0) return(div(style = "padding: 10px; color: #666;", "No recommendations found."))
+    
+    tagList(
+      div(style = "display: flex; overflow-x: auto; padding-bottom: 10px;",
+        lapply(seq_len(nrow(books)), function(i) {
+          div(style = "flex: 0 0 auto; width: 180px; margin-right: 15px;",
+            div(style = "height: 240px; background: white; border-radius: 8px; overflow: hidden; box-shadow: 0 2px 8px rgba(0,0,0,0.1);",
+              if (!is.null(books$Image.URL.S[i]) && nchar(books$Image.URL.S[i]) > 0) {
+                tags$img(src = books$Image.URL.S[i], style = "width: 100%; height: 160px; object-fit: cover;")
+              } else {
+                div(style = "height: 160px; background: #f0f0f0; display: flex; align-items: center; justify-content: center;",
+                    icon("book", style = "font-size: 48px; color: #999;"))
+              },
+              div(style = "padding: 12px;",
+                  h5(style = "margin: 0 0 5px 0; font-size: 14px; white-space: normal;", books$Book.Title[i]),
+                  p(style = "margin: 0; font-size: 12px; color: #666;", books$Book.Author[i])
+              )
+            )
+          )
+        })
+      )
+    )
+  })
+
+  # Render books by same author in horizontal cards
+  output$same_author_cards <- renderUI({
+    books <- same_author_books()
+    
+    if (is.character(books)) return(div(style = "padding: 10px; color: #666;", books))
+    if (nrow(books) == 0) return(div(style = "padding: 10px; color: #666;", "No other books by this author found"))
+    
+    tagList(
+      div(style = "display: flex; overflow-x: auto; padding-bottom: 10px;",
+        lapply(seq_len(nrow(books)), function(i) {
+          div(style = "flex: 0 0 auto; width: 180px; margin-right: 15px;",
+            div(style = "height: 240px; background: white; border-radius: 8px; overflow: hidden; box-shadow: 0 2px 8px rgba(0,0,0,0.1);",
+              if (!is.null(books$Image.URL.S[i]) && nchar(books$Image.URL.S[i]) > 0) {
+                tags$img(src = books$Image.URL.S[i], style = "width: 100%; height: 160px; object-fit: cover;")
+              } else {
+                div(style = "height: 160px; background: #f0f0f0; display: flex; align-items: center; justify-content: center;",
+                    icon("book", style = "font-size: 48px; color: #999;"))
+              },
+              div(style = "padding: 12px;",
+                  h5(style = "margin: 0 0 5px 0; font-size: 14px; white-space: normal;", books$Book.Title[i]),
+                  p(style = "margin: 0; font-size: 12px; color: #666;", books$Book.Author[i])
+              )
+            )
+          )
+        })
+      )
+    )
+  })
+
+  # Render top books cards
+  output$top_books_cards <- renderUI({
+    books <- get_top_books()
+    
+    if (is.character(books)) return(div(style = "padding: 10px; color: #666;", books))
+    if (nrow(books) == 0) return(div(style = "padding: 10px; color: #666;", "No top books found"))
+
+    tagList(
+      div(style = "display: flex; overflow-x: auto; padding-bottom: 10px;",
+        lapply(seq_len(nrow(books)), function(i) {
+          div(style = "flex: 0 0 auto; width: 180px; margin-right: 15px;",
+            div(style = "height: 240px; background: white; border-radius: 8px; overflow: hidden; box-shadow: 0 2px 8px rgba(0,0,0,0.1);",
+              if (!is.null(books$Image.URL.S[i]) && nchar(books$Image.URL.S[i]) > 0) {
+                tags$img(src = books$Image.URL.S[i], style = "width: 100%; height: 160px; object-fit: cover;")
+              } else {
+                div(style = "height: 160px; background: #f0f0f0; display: flex; align-items: center; justify-content: center;",
+                    icon("book", style = "font-size: 48px; color: #999;"))
+              },
+              div(style = "padding: 12px;",
+                  h5(style = "margin: 0 0 5px 0; font-size: 14px; white-space: normal;", books$Book.Title[i]),
+                  p(style = "margin: 0; font-size: 12px; color: #666;", books$Book.Author[i])
+              )
+            )
+          )
+        })
+      )
+    )
+  })
+
+  # Render same-year books in horizontal cards
+  output$same_year_cards <- renderUI({
+    books <- same_year_books()
+    
+    if (is.character(books)) return(div(style = "padding: 10px; color: #666;", books))
+    if (nrow(books) == 0) return(div(style = "padding: 10px; color: #666;", "No other books from this year found"))
+    
+    div(style = "display: flex; flex-wrap: nowrap; gap: 15px;",
+        lapply(1:nrow(books), function(i) {
+          has_image <- !is.null(books$Image.URL.S[i]) && nchar(books$Image.URL.S[i]) > 0
+          
+          div(style = "flex: 0 0 auto; width: 180px; height: 280px; background: white; border-radius: 8px; overflow: hidden; box-shadow: 0 2px 8px rgba(0,0,0,0.1);",
+              if (has_image) {
+                tags$img(src = books$Image.URL.S[i], style = "width: 100%; height: 160px; object-fit: contain; background: #f5f5f5;")
+              } else {
+                div(style = "height: 160px; background: #e1e1e1; display: flex; align-items: center; justify-content: center;",
+                    icon("calendar-alt", style = "font-size: 48px; color: #555;"))
+              },
+              div(style = "padding: 12px; height: 120px; display: flex; flex-direction: column;",
+                  h5(style = "margin: 0 0 8px 0; font-size: 14px;", books$Book.Title[i]),
+                  p(style = "margin: 0; font-size: 12px; color: #666;", paste("by", books$Book.Author[i])),
+                  p(style = "margin: 4px 0 0 0; font-size: 11px; color: #999;",
+                    paste("Year:", books$Year.Of.Publication[i]))
+              )
+          )
+        })
+    )
+  })
+
+  # Load EDA tab server logic (modular)
+  eda_tab_server("eda", book_reference = book_reference, ratings = ratings, books)
+}
+
+# Run the app
+## shinyApp(ui = ui, server = server)
+
+
+```
+
+
+# Visualisation Tab 
+
+```{r}
+
+# eda_tab.R
+# Required packages
+library(shiny)
+library(ggplot2)
+library(plotly)
+library(dplyr)
+library(tidygeocoder)
+
+# UI function for the EDA tab
+eda_tab_ui <- function(id) {
+  ns <- NS(id)
+  tabPanel("EDA",
+           sidebarLayout(
+             sidebarPanel(
+               h4("Exploratory Data Options"),
+               helpText("Explore user ratings, book popularity, publication trends, and more.")
+             ),
+             mainPanel(
+               tabsetPanel(
+                 tabPanel("Ratings Distribution", plotlyOutput(ns("plot_ratings"))),
+                 tabPanel("Top Authors", plotlyOutput(ns("plot_top_authors"))),
+                 tabPanel("User Age Distribution", plotlyOutput(ns("plot_age_distribution")))
+                 
+               )
+             )
+           )
+  )
+}
+
+# Server logic for the EDA tab
+eda_tab_server <- function(id, book_reference, ratings, books) {
+  moduleServer(id, function(input, output, session) {
+    
+    output$plot_ratings <- renderPlotly({
+      p <- ggplot(ratings, aes(x = Book.Rating)) +
+        geom_histogram(bins = 10, fill = "steelblue", color = "white") +
+        theme_minimal() +
+        labs(title = "Distribution of Book Ratings", x = "Rating", y = "Count")
+      ggplotly(p)
+    })
+    
+    output$plot_top_authors <- renderPlotly({
+      top_authors <- book_reference %>%
+        group_by(Book.Author) %>%
+        summarise(Count = n()) %>%
+        arrange(desc(Count)) %>%
+        slice_head(n = 10)
+      
+      p <- ggplot(top_authors, aes(x = reorder(Book.Author, Count), y = Count)) +
+        geom_col(fill = "darkorange") +
+        coord_flip() +
+        theme_minimal() +
+        labs(title = "Top 10 Most Frequent Authors", x = "Author", y = "Number of Books")
+      ggplotly(p)
+    })
+    
+    output$plot_age_distribution <- renderPlotly({
+      # Clean and filter age if needed
+      age_data <- users %>%
+        filter(!is.na(Age), Age >= 5, Age <= 100)  # filter out invalid ages
+      
+      p <- ggplot(age_data, aes(x = Age)) +
+        geom_histogram(binwidth = 5, fill = "mediumseagreen", color = "white") +
+        theme_minimal() +
+        labs(title = "Distribution of User Ages", x = "Age", y = "Number of Users")
+      
+      ggplotly(p)
+    })
+    
+    
+  })
+}
+
+
+```
+
+
+## Narrative and Summary
+
+Through this project, we have developed a book recommendation system that is capable of suggesting similar books based on user preferences. The system uses collaborative filtering (cosine similarity) to determine the similarity between books and recommend the most similar ones. We also explored the top-rated books and books by author and publication year as part of the recommendations.
+
+The system’s main limitations are:
+- The quality of recommendations is limited to the amount and variety of data available.
+- We filtered the dataset for users with at least 200 ratings and books with at least 50 ratings, which may eliminate some users and books from the recommendation process.
+
+## Conclusion
+
+This recommendation system provides a useful way for users to discover new books based on their tastes and preferences. Future improvements could include adding more sophisticated recommendation techniques, such as matrix factorization, or incorporating additional features like genre and tags for even more personalized suggestions.
+
+```
+
